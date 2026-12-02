@@ -81,6 +81,10 @@ def create_app() -> FastAPI:
         if expected and not secrets.compare_digest(authorization or "", "Bearer " + expected):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="A valid bearer token is required")
 
+    @app.get("/", tags=["operations"])
+    def service_info():
+        return {"service": "Pulse Telemetry API", "docs": "/api/docs", "health": "/healthz"}
+
     @app.get("/healthz", tags=["operations"])
     def liveness():
         return {"status": "ok", "service": "pulse-api"}

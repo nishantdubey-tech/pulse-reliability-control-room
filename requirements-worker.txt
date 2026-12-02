@@ -1,0 +1,2 @@
+-r requirements.txt
+aiokafka==0.12.0

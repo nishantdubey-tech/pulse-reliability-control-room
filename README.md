@@ -18,6 +18,23 @@ Open http://localhost:8080 and http://localhost:8000/api/docs. The dashboard che
 
 The Compose credentials are local development defaults only. Never reuse them outside your machine. Persistent data stays in named local volumes. Stop services with `Ctrl-C`; use `docker compose down -v` when you intentionally want to erase the demo data.
 
+## Deploy the API to Vercel
+
+Vercel runs the FastAPI app as a serverless function using the entrypoint in `pyproject.toml`. Import this repository at [vercel.com/new](https://vercel.com/new) and keep the project root set to the repository root. Before deploying, attach a PostgreSQL database and Redis service in Vercel Marketplace, then add these Project Environment Variables:
+
+| Variable | Value |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL connection string using `postgresql+psycopg://`; use the provider's pooled connection URL |
+| `REDIS_URL` | Redis connection URL from the Vercel Redis integration |
+| `CORS_ORIGINS` | `https://nishantdubey-tech.github.io` |
+| `EVENTS_PER_MINUTE` | `60` |
+
+Deploy to Production and verify `/healthz`, `/readyz`, and `/api/docs` on the assigned Vercel domain. In the GitHub Pages dashboard, open **Configure API connection** and paste that domain to connect live reads and event ingestion. Keep the endpoint public for this portfolio demo; the API validates payloads and applies Redis quotas. Do not add a public browser token.
+
+For automatic connection on every Pages build, add a repository Actions variable named `PULSE_API_BASE` with the Vercel URL. The Pages workflow passes that public URL into the dashboard build; it is not a secret.
+
+Vercel runs the request/query API; it does not keep the Kafka worker running as a long-lived process. Events are durably saved to PostgreSQL's outbox and appear in the dashboard, but remain queued until a separate worker is deployed with broker access. The complete API + Kafka processing path remains available through Docker Compose. This project does not provision a cloud database or broker automatically; cloud services must be attached to the Vercel project.
+
 ### Kubernetes app manifests
 
 The templates under `deploy/k8s` install the API and worker; they expect externally provisioned PostgreSQL, Redis and Kafka-compatible services. Build and load the image into a local `kind` cluster, create its connection secret without committing credentials, then apply the manifests:
@@ -50,6 +67,16 @@ Create the namespace first (`kubectl create namespace pulse`) before creating th
 | `GET /metrics` | Prometheus counters |
 | `GET http://localhost:8001/metrics` | Worker processed-event counter |
 | `GET /api/docs` | OpenAPI / Swagger UI |
+
+Run tests and the frontend build without Docker:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements-dev.txt
+python -m pytest -q
+cd web && npm ci && npm run build
+```
 
 Optional `PULSE_API_TOKEN` enables bearer authentication on event ingestion and scenario routes. `CORS_ORIGINS`, `EVENTS_PER_MINUTE`, `DATABASE_URL`, `REDIS_URL`, and `KAFKA_BOOTSTRAP_SERVERS` are configurable. The browser demo has no default secrets.
 

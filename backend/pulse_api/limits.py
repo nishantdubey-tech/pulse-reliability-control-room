@@ -10,6 +10,8 @@ class RateLimiter:
 
     def __init__(self):
         self.redis_url = os.getenv("REDIS_URL")
+        if os.getenv("VERCEL") and not self.redis_url:
+            raise RuntimeError("Set REDIS_URL to a shared Redis service in Vercel.")
         self.limit = int(os.getenv("EVENTS_PER_MINUTE", "60"))
         self.window = 60
         self._local = defaultdict(deque)
