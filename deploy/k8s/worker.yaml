@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pulse-worker
+  labels: {app: pulse-worker}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: pulse-worker}
+  template:
+    metadata:
+      labels: {app: pulse-worker}
+    spec:
+      containers:
+        - name: worker
+          image: pulse-api:local
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "pulse_api.worker"]
+          ports:
+            - {name: metrics, containerPort: 8001}
+          envFrom:
+            - configMapRef: {name: pulse-runtime}
+            - secretRef: {name: pulse-connections}
+          resources:
+            requests: {cpu: 100m, memory: 192Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities: {drop: [ALL]}

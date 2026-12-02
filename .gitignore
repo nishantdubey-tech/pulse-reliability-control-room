@@ -1,0 +1,12 @@
+.DS_Store
+.env
+.venv/
+__pycache__/
+*.py[cod]
+*.tsbuildinfo
+.pytest_cache/
+pulse.db
+pulse-test.db
+node_modules/
+web/dist/
+web/.npm-cache/

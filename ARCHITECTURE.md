@@ -1,107 +1,68 @@
 # Architecture and engineering notes
 
-## Scope
+## Product and scope
 
-Pulse is a static, browser-only prototype. It models a platform observability surface, not an operational monitoring product. The dashboard's starting values are illustrative sample telemetry. User-triggered actions update in-memory service and event state; the duplicate and rate-limit demonstrations use `sessionStorage`. Refreshing the page resets the dashboard.
+Pulse is a small, runnable reliability control room for a fictional consumer platform. The React UI works in two explicit modes: GitHub Pages uses illustrative sample values; local mode connects to a Python API and reads persisted telemetry. The local stack includes PostgreSQL, Redis, Redpanda, an API, a worker and a static web server. It is a portfolio-scale implementation, not a claim of production operations or measured national-scale capacity.
 
-## Product model
-
-The fictional platform has six independently deployable services. The control room brings together four operator questions:
-
-1. Is customer-facing service healthy right now?
-2. Is latency or error consumption putting an objective at risk?
-3. Which dependency or consumer needs attention?
-4. What changed immediately before the signal moved?
-
-The overview uses request rate, p95 latency, error rate, event count, service status, and three 30-day objectives. The event stream adds operational context such as queue lag, autoscaling, deployments, and circuit breaker transitions.
-
-## Event contract
-
-The dialog illustrates this envelope (generated values shown as examples):
-
-```json
-{
-  "event_id": "evt_demo_7f31",
-  "idempotency_key": "idem_demo_a19c",
-  "timestamp": "2026-12-02T04:30:00.000Z",
-  "service": "checkout-api",
-  "type": "request.latency",
-  "severity": "warning",
-  "labels": { "source": "pulse-demo", "region": "ap-south-1" }
-}
-```
-
-The prototype validates selected fields in the browser and returns simulated outcomes: `202` for accepted events, `409` for a duplicate service/type key within the session, and `429` when requests arrive inside a short throttle window. In production, client-side checks are only a usability feature; all validation and enforcement must be repeated on a trusted server.
-
-## Proposed production flow
+## Runtime architecture
 
 ```mermaid
 flowchart LR
-  S[Services / edge agents] --> G[API gateway]
-  G --> V[Schema + auth + quota]
-  V --> I[Ingestion API]
-  I --> D[(Idempotency store)]
-  I --> K[Partitioned event broker]
-  K --> C[Stream processors]
-  C --> TS[(Time-series store)]
-  C --> A[Alert evaluator]
-  TS --> Q[Query API]
-  Q --> UI[Operator dashboard]
-  A --> N[On-call notification]
+  UI[React + TypeScript dashboard] -->|REST / CORS| API[FastAPI ingestion + query API]
+  API -->|transaction| PG[(PostgreSQL events + outbox)]
+  API -->|sliding window| R[(Redis)]
+  W[Python worker] -->|publish / consume| K[Redpanda Kafka API]
+  PG -->|pending outbox| W
+  K -->|consumer group| W
+  W -->|processed state + anomaly labels| PG
+  API -->|Prometheus counters| M[/metrics/]
+  API -. instrumentation .-> O[OpenTelemetry SDK hooks]
 ```
 
-### Ingestion
+### Ingestion and delivery guarantee
 
-- Authenticate service identity with short-lived workload credentials; authorize allowed event types per service.
-- Enforce payload size, schema version, timestamp skew, and per-tenant quotas at the edge.
-- Use a bounded token bucket to absorb short bursts while protecting downstream consumers. Return `429` plus `Retry-After` when full.
-- Deduplicate on `(tenant, idempotency_key)` in a TTL store. The event ID remains distinct from the idempotency key.
-- Acknowledge only after broker durability reaches the chosen replication policy. Include a correlation ID in every response.
+`POST /api/v1/events` validates a bounded event schema and optional bearer token. A per-tenant sliding-window limiter uses Redis Lua so each quota check is atomic across API replicas. Without `REDIS_URL`, it uses an in-process fallback suitable only for local development. The API writes the event and its outbox record in one PostgreSQL transaction. The `202` response means the event is committed and queued, not yet consumed.
 
-### Stream processing and failure behavior
+The worker publishes outbox records to `pulse.telemetry.v1` with Kafka producer idempotence enabled and `acks=all`. A crash after broker acknowledgement but before the outbox update can publish a duplicate; the consumer therefore checks `processed_at` before applying effects. Kafka offsets are committed after messages are processed. Repeated publish failures are retained in PostgreSQL with `dead_letter` status for inspection. The current demo does not provide a separate DLQ topic, notification workflow, or replay UI.
 
-- Partition by tenant/service or entity key to balance throughput while retaining needed ordering within a key.
-- Make consumers idempotent because at-least-once delivery can replay messages.
-- Retry transient failures with capped exponential backoff and jitter. Send poison events to a dead-letter queue with reason metadata.
-- Track consumer lag and oldest-message age. Apply backpressure instead of allowing unbounded memory growth.
-- Circuit breakers prevent repeated calls to a failing dependency. Autoscaling responds to backlog and saturation, not request rate alone.
+The worker detects latency outliers against up to 100 prior processed values for the same service using median absolute deviation and a minimum sample count. This is transparent statistical behavior, not an ML model. The API overview reads the most recent five-minute events and computes a simple service view; it is not a calibrated long-window SLO engine.
 
-### SLOs and alerting
+## Event contract
 
-Use request-based SLIs (good events / eligible events) over explicit rolling windows. Availability, latency, and delivery objectives should be separate because they fail differently. Alert on multi-window error-budget burn rate so a brief noisy blip does not page, while a fast sustained burn does. The demo percentages are illustrative and should never be read as measured service results.
+```json
+{
+  "service": "checkout-api",
+  "event_type": "request.latency",
+  "severity": "warning",
+  "value": 214,
+  "region": "ap-south-1",
+  "labels": {"source": "pulse-ui"},
+  "idempotency_key": "ui-unique-key-123"
+}
+```
 
-### Observability
+The tenant and idempotency key are persisted with a unique constraint on `(tenant_id, idempotency_key)`. The same key returns the existing event; a distinct key creates a new one. The scenario endpoint generates a fixed, bounded synthetic batch and does not call external services.
 
-Propagate trace and correlation IDs across gateway, broker, and consumers. Prefer histograms for latency and bounded-cardinality labels for metrics; do not put user IDs or arbitrary request data into metric labels. Keep structured logs useful for diagnosis while excluding secrets and personal data.
+## Operating and deployment choices
 
-## Key trade-offs
-
-| Decision | Benefit | Cost / risk | Mitigation |
-| --- | --- | --- | --- |
-| Acknowledge after durable broker write | Clear acceptance semantics | Adds broker latency to ingestion | Batch safely; expose queue-accepted separately from processed |
-| Partition by entity key | Preserves relevant local ordering | Hot keys and skew | Monitor partition load; allow repartition strategy |
-| At-least-once delivery | Higher availability and simpler recovery | Duplicate processing | Idempotent consumers and dedupe keys |
-| Short idempotency TTL | Bounded storage | Very late retries may duplicate | Choose TTL from client retry horizon; retain event IDs longer |
-| Token bucket at gateway | Protects downstream systems under bursts | Can reject legitimate sudden demand | Per-tenant quotas, fair sharing, explicit retry guidance |
-| Burn-rate alerting | Pages on user-impacting budget exhaustion | Needs calibrated windows and thresholds | Review against historical incident data |
+- Docker Compose is the complete local path. Credentials in its compose file are development-only.
+- Kubernetes templates deploy the API and worker and expose the API with readiness/liveness probes. They expect PostgreSQL, Redis, and Kafka-compatible services to be provisioned separately and referenced through a Kubernetes Secret.
+- GitHub Actions runs backend tests and a strict frontend build. GitHub Pages publishes only the static frontend bundle; it is not a public API deployment.
+- Prometheus counters cover accepted, rejected, and processed events. FastAPI and SQLAlchemy OpenTelemetry instrumentation is installed; an OTLP endpoint can be configured for a collector.
 
 ## Security and privacy boundaries
 
-The browser demo contains no credentials and sends no telemetry to a server. Browser storage is not a security boundary. A real system needs server-side authentication, authorization, input validation, tenant isolation, quotas, audit logging, encrypted transport/storage, secret rotation, and retention/deletion controls. Event schemas should explicitly prohibit direct identifiers and sensitive payloads unless there is a reviewed need and policy.
+The browser persists only the API base URL in local storage. A bearer token is kept in React state and disappears on refresh. The API defaults to no token requirement for the local demo; set `PULSE_API_TOKEN` when exposing a private endpoint. CORS is allowlisted. Validation rejects extra fields and constrains event sizes and values.
 
-## Known prototype limits
+Before public production use, add TLS, managed workload identity, secret rotation, authorization scopes, database migrations, backup/restore procedures, retention and deletion controls, dependency vulnerability scanning, structured audit logging, and a privacy-reviewed event schema. Do not put personal data or secrets in event labels.
 
-- No backend, database, real broker, real metric source, authentication, or durable state.
-- No load/performance claims; the chart and starting metrics are representative demo content.
-- The anomaly flow is a user-triggered scenario, not an ML detector.
-- The client simulation is intentionally small and is not production-grade rate limiting or deduplication.
+## Trade-offs and limits
 
-## Next implementation steps
-
-1. Add a FastAPI ingestion/query service with versioned Pydantic event schemas and OpenAPI documentation.
-2. Persist idempotency state in Redis with TTL and use Postgres for service/tenant configuration.
-3. Add Kafka-compatible broker ingestion and a consumer group with retry and dead-letter handling.
-4. Export OpenTelemetry traces and metrics; use an explicit histogram and SLO query model.
-5. Add unit/integration tests for schema rejection, duplicate keys, quota boundaries, consumer replay, and tenant isolation.
-6. Package API/worker with Docker Compose for a reproducible local environment; add CI for lint, tests, and image scanning.
-7. Run a load test with a declared workload and report latency percentiles, throughput, and resource usage before making scale claims.
+| Choice | Benefit | Cost / limitation |
+| --- | --- | --- |
+| PostgreSQL transactional outbox | Event and delivery record commit atomically | Worker polling adds a small delay and requires cleanup policy |
+| At-least-once broker delivery + idempotent consumer | Safe recovery around process restarts | Duplicate broker records can exist |
+| Redis sliding window | Shared atomic per-tenant quota | Redis outage needs explicit operational policy; local fallback is per-process |
+| Redpanda single node | Kafka-compatible pipeline without a cloud account | No redundancy and no production throughput evidence |
+| Median/MAD detector | Explainable and robust to some outliers | Needs representative baseline data and calibration |
+| Static public frontend | Simple, reproducible public portfolio link | Live backend is available only when a viewer runs or separately deploys the stack |

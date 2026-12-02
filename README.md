@@ -1,56 +1,86 @@
 # Pulse — Network Reliability Control Room
 
-> A recruiter-ready systems engineering showcase for operating a high-volume digital platform.
+Pulse is a portfolio project for the Jio Platforms Software Development Engineer (GET) role. It combines an accessible operator dashboard with a runnable event ingestion API and streaming pipeline. The hosted GitHub Pages version uses explicit illustrative sample data; the complete interactive pipeline runs locally with Docker Compose.
 
-Pulse is an interactive control-room demo for a fictional consumer platform in Mumbai. It makes core service ownership concepts visible: request rate, tail latency, error budgets, event processing, service health, streaming telemetry, idempotency, rate limiting, anomaly detection, and graceful recovery.
+**Live dashboard:** [nishantdubey-tech.github.io/pulse-reliability-control-room](https://nishantdubey-tech.github.io/pulse-reliability-control-room/) · **API docs (local):** http://localhost:8000/api/docs · **Design notes:** [ARCHITECTURE.md](ARCHITECTURE.md) · **JD mapping:** [docs/JD-COVERAGE.md](docs/JD-COVERAGE.md)
 
-**Live demo:** [Open Pulse](https://nishantdubey-tech.github.io/pulse-reliability-control-room/) · **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
+## Run the complete project
 
-## Try the demo
-
-- Choose **Simulate spike** to demonstrate traffic growth and an anomaly/SLO breach with an event in the stream.
-- Choose **Ingest event** to send a sample event through client-side validation, an idempotency guard, and a short rate-limit window. Try two different events quickly to see the simulated `429`; resend the same service/type to see the `409` duplicate response.
-- Change the traffic range, open the event stream, and inspect service and SLO states.
-
-All telemetry and outcomes are deterministic demo data or browser-local simulation. There is no real network, customer, or production data, and the demo has no backend. The interface demonstrates the product and system behavior; it does not claim measured production throughput or a deployed distributed service.
-
-## Engineering concepts represented
-
-| Concept | Demo surface | Production implementation direction |
-| --- | --- | --- |
-| Service health | Six service table with latency and error state | Health/readiness probes and dependency-aware status |
-| Tail latency and SLOs | P95 panel, latency objective, and budget cues | Histograms, rolling windows, burn-rate alerts |
-| Event processing | Recent event stream and ingest dialog | Partitioned broker, consumer groups, retry and DLQ |
-| Idempotency | Duplicate event response | Persisted idempotency key with bounded TTL |
-| Rate limiting | Short client-side ingest throttle | Per-tenant token bucket at API gateway |
-| Anomaly handling | Simulated spike and SLO state change | Robust baseline + alert correlation + runbook |
-| Resilience | Autoscaling and circuit-breaker story in events | Backpressure, bounded retries, bulkheads, circuit breakers |
-
-These production directions are design proposals, not implemented infrastructure. See the [trade-offs and scaling notes](ARCHITECTURE.md).
-
-## Run locally
-
-No package install or API key is required. Serve this directory with any static web server:
+Requirements: Docker Desktop (or Docker Engine) with Compose, and 4 GB available memory for PostgreSQL, Redis, Redpanda, API, worker and web app.
 
 ```bash
-python3 -m http.server 8000
+git clone https://github.com/nishantdubey-tech/pulse-reliability-control-room.git
+cd pulse-reliability-control-room
+docker compose up --build
 ```
 
-Open [http://localhost:8000](http://localhost:8000).
+Open http://localhost:8080 and http://localhost:8000/api/docs. The dashboard checks the local API every 10 seconds. Use **Simulate spike** to queue a bounded batch of synthetic events or **Ingest event** to send one event. Settings let you connect another API and optionally enter a bearer token; the endpoint is saved locally, but the token is kept only in browser memory.
 
-## Deploy
+The Compose credentials are local development defaults only. Never reuse them outside your machine. Persistent data stays in named local volumes. Stop services with `Ctrl-C`; use `docker compose down -v` when you intentionally want to erase the demo data.
 
-The repository includes a GitHub Actions workflow that publishes the static demo to GitHub Pages on pushes to `main`. In repository settings, enable **Pages → Build and deployment → GitHub Actions** once. The workflow then uploads the repository root as the Pages artifact and deploys it.
+### Kubernetes app manifests
+
+The templates under `deploy/k8s` install the API and worker; they expect externally provisioned PostgreSQL, Redis and Kafka-compatible services. Build and load the image into a local `kind` cluster, create its connection secret without committing credentials, then apply the manifests:
+
+```bash
+kubectl create namespace pulse
+docker build -t pulse-api:local .
+kind load docker-image pulse-api:local
+kubectl create secret generic pulse-connections -n pulse \
+  --from-literal=DATABASE_URL='postgresql+psycopg://USER:PASSWORD@HOST:5432/DB' \
+  --from-literal=REDIS_URL='redis://HOST:6379/0' \
+  --from-literal=KAFKA_BOOTSTRAP_SERVERS='broker:9092' \
+  --from-literal=PULSE_API_TOKEN='replace-with-a-long-random-token'
+kubectl apply -k deploy/k8s
+kubectl -n pulse port-forward service/pulse-api 8000:80
+```
+
+Create the namespace first (`kubectl create namespace pulse`) before creating the Secret. Managed clusters need a registry image reference and a private image pull setup in place of the local `kind load` step.
+
+### API and operational endpoints
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /healthz` | Process liveness |
+| `GET /readyz` | PostgreSQL readiness and Redis status |
+| `GET /api/v1/overview` | Five-minute service summary from PostgreSQL |
+| `GET /api/v1/events/recent?limit=25` | Recent persisted telemetry |
+| `POST /api/v1/events` | Validated event ingestion with idempotency |
+| `POST /api/v1/scenarios/spike` | Bounded synthetic traffic scenario |
+| `GET /metrics` | Prometheus counters |
+| `GET http://localhost:8001/metrics` | Worker processed-event counter |
+| `GET /api/docs` | OpenAPI / Swagger UI |
+
+Optional `PULSE_API_TOKEN` enables bearer authentication on event ingestion and scenario routes. `CORS_ORIGINS`, `EVENTS_PER_MINUTE`, `DATABASE_URL`, `REDIS_URL`, and `KAFKA_BOOTSTRAP_SERVERS` are configurable. The browser demo has no default secrets.
+
+## How the event path works
+
+1. FastAPI validates the schema and applies per-tenant rate limits using Redis (or a process-local fallback when Redis is not configured).
+2. PostgreSQL commits the event and a transactional outbox row together; an accepted response means safely queued for broker delivery.
+3. The worker publishes outbox records to Redpanda's Kafka API, then consumes them with manual offset commits.
+4. The consumer marks the event processed idempotently and applies an explainable median/MAD latency outlier detector.
+5. The React dashboard reads persisted events and service summaries. The landing page labels sample mode and never presents sample values as live measurements.
+
+This is a reproducible portfolio system, not a public production service. For a real deployment, supply managed database, Redis and Kafka endpoints; provision secrets outside source control; add TLS, identity and retention policies; and calibrate quotas and alert thresholds against workload evidence.
 
 ## Stack
 
-- Semantic HTML, modern CSS, and vanilla JavaScript; no runtime framework or dependency chain.
-- Responsive dashboard layout, accessible labels, native dialogs, and live status announcements.
-- GitHub Actions for static deployment.
+- **Frontend:** React 19, TypeScript, Vite, responsive semantic HTML and accessible status announcements.
+- **API:** Python 3.12, FastAPI, Pydantic, SQLAlchemy, OpenAPI.
+- **Data and messaging:** PostgreSQL, Redis, Kafka-compatible Redpanda, transactional outbox, idempotent consumer.
+- **Reliability:** sliding-window rate limiting, health/readiness endpoints, Prometheus metrics, OpenTelemetry instrumentation hooks, explainable median/MAD anomaly detection.
+- **Delivery:** Docker, Docker Compose, Kubernetes manifests, GitHub Actions CI and GitHub Pages static demo.
+- **Quality:** pytest API and detector tests, TypeScript strict build in CI.
 
-## Project story
+## Project structure
 
-Pulse is built to demonstrate engineering thinking relevant to platform software: expose the signals that matter to a product, make failure states understandable, and show where an interactive prototype ends and a production design begins. The [architecture note](ARCHITECTURE.md) documents request flow, data contracts, scaling choices, security boundaries, and next steps.
+```text
+backend/pulse_api/      FastAPI app, persistence, limits, anomaly detector, Kafka worker
+web/src/                React + TypeScript control room
+deploy/k8s/             Kubernetes app workload templates (external data services)
+docs/JD-COVERAGE.md     Honest mapping from JD themes to project evidence
+ARCHITECTURE.md         Data flow, trade-offs, security boundary and limitations
+```
 
 ## License
 

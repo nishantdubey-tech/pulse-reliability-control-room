@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pulse-runtime
+data:
+  EVENTS_PER_MINUTE: "60"
+  CORS_ORIGINS: "https://nishantdubey-tech.github.io"
+  OTEL_SERVICE_NAME: "pulse-api"
